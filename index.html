@@ -84,8 +84,14 @@ const DB=(()=>{
   return{open,
     all:s=>tx(s,"readonly",o=>o.getAll()),
     get:(s,id)=>tx(s,"readonly",o=>o.get(id)),
-    put:(s,v)=>tx(s,"readwrite",o=>o.put(s==="dels"||v._clean?v:{...v,_dirty:1})),
-    del:async(s,id)=>{await tx(s,"readwrite",o=>o.delete(id));if(s!=="dels")await tx("dels","readwrite",o=>o.put({id:s+":"+id,store:s,rid:id,at:Date.now()}))}};
+    raw:(s,m,f)=>tx(s,m,f),
+    put:async(s,v)=>{const r=await tx(s,"readwrite",o=>o.put(s==="dels"?v:{...v,_dirty:1}));if(s!=="dels")setTimeout(()=>window.scheduleSync&&scheduleSync(),0);return r},
+    del:async(s,id)=>{
+      let meta=null;
+      if(s!=="dels"){const r=await tx(s,"readonly",o=>o.get(id));
+        if(r&&r._rev){let T=r.tripId;if(s==="photos"){const sp=await tx("spots","readonly",o=>o.get(r.spotId));T=sp&&sp.tripId}meta={tripId:T}}}
+      await tx(s,"readwrite",o=>o.delete(id));
+      if(meta){await tx("dels","readwrite",o=>o.put({id:s+":"+id,store:s,rid:id,at:Date.now(),...meta}));setTimeout(()=>window.scheduleSync&&scheduleSync(),0)}}};
 })();
 
 /* ---------- 写真:縮小・EXIF(GPS/日時) ---------- */
@@ -167,12 +173,13 @@ function route(){
   if(p[0]==="trip")return viewTrip(p[1],p[2]||"list");
   if(p[0]==="spot")return viewSpot(p[1],p[2]);
   if(p[0]==="map")return viewAllMap();
+  if(p[0]==="settings")return viewSettings();
   viewTrips();
 }
 window.addEventListener("hashchange",route);
 
 async function viewTrips(){
-  setHead("訪問ログ",`<a href="#/map">地図(全体)</a>`);
+  setHead("訪問ログ",`<a href="#/settings">設定・同期</a> <a href="#/map">地図</a>`);
   const trips=(await DB.all("trips")).sort((a,b)=>(b.start||"").localeCompare(a.start||""));
   const spots=await DB.all("spots");
   app.innerHTML=`<div class="row" style="margin-bottom:12px"><button class="btn" id="newTrip">＋ 旅行を追加</button>
@@ -372,17 +379,137 @@ async function restore(e){
   alert("読み込みました");route();
 }
 
+/* ---------- Dropbox 連携(アプリ専用フォルダ。OAuth PKCE。アプリキーのみ使用) ---------- */
+const DBX={
+  key:()=>localStorage.getItem("dbx_key")||"zwtdm88h9fdi7tt", // アプリキー(公開してよい識別子。秘密のApp secretは使わない)
+  tok:()=>{try{return JSON.parse(localStorage.getItem("dbx_tok")||"null")}catch(e){return null}},
+  redirect:()=>location.origin+location.pathname.replace(/index\.html$/,""),
+  connected:()=>!!(DBX.tok()&&DBX.tok().refresh),
+};
+const b64u=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+async function dbxConnect(key){
+  key=key.trim();if(!key){alert("アプリキーを入力してください");return}
+  localStorage.setItem("dbx_key",key);
+  const ver=b64u(crypto.getRandomValues(new Uint8Array(48)));
+  localStorage.setItem("dbx_ver",ver);
+  const ch=b64u(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(ver)));
+  location.href="https://www.dropbox.com/oauth2/authorize?"+new URLSearchParams({client_id:key,response_type:"code",code_challenge:ch,code_challenge_method:"S256",token_access_type:"offline",redirect_uri:DBX.redirect()});
+}
+async function dbxTokenReq(params){
+  const r=await fetch("https://api.dropboxapi.com/oauth2/token",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({client_id:DBX.key(),...params})});
+  if(!r.ok)throw new Error("Dropbox認証エラー: "+(await r.text()).slice(0,200));
+  return r.json();
+}
+async function dbxHandleReturn(){
+  const q=new URLSearchParams(location.search);
+  if(!q.get("code")&&!q.get("error"))return;
+  const code=q.get("code"),err=q.get("error");
+  history.replaceState(null,"",location.pathname+(location.hash||""));
+  if(err){alert("Dropboxの接続がキャンセルされました");return}
+  try{
+    const t=await dbxTokenReq({grant_type:"authorization_code",code,code_verifier:localStorage.getItem("dbx_ver")||"",redirect_uri:DBX.redirect()});
+    localStorage.setItem("dbx_tok",JSON.stringify({access:t.access_token,refresh:t.refresh_token,exp:Date.now()+t.expires_in*1000-60000}));
+    localStorage.removeItem("dbx_ver");location.hash="#/settings";
+  }catch(e){alert(e.message)}
+}
+async function dbxToken(){
+  let t=DBX.tok();if(!t)throw new Error("Dropbox未接続");
+  if(Date.now()>t.exp){const n=await dbxTokenReq({grant_type:"refresh_token",refresh_token:t.refresh});t={...t,access:n.access_token,exp:Date.now()+n.expires_in*1000-60000};localStorage.setItem("dbx_tok",JSON.stringify(t))}
+  return t.access;
+}
+const argJson=o=>JSON.stringify(o).replace(/[\u007f-\uffff]/g,c=>"\\u"+("0000"+c.charCodeAt(0).toString(16)).slice(-4));
+async function dbxCall(url,opt){
+  const r=await fetch(url,{...opt,headers:{...opt.headers,Authorization:"Bearer "+await dbxToken()}});
+  if(!r.ok){const t=await r.text();const e=new Error("Dropbox "+r.status+": "+t.slice(0,160));e.notFound=/not_found/.test(t);throw e}
+  return r;
+}
+const dbxRpc=(ep,body)=>dbxCall("https://api.dropboxapi.com/2/"+ep,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}).then(r=>r.json());
+const dbxUp=(path,blob)=>dbxCall("https://content.dropboxapi.com/2/files/upload",{method:"POST",headers:{"Content-Type":"application/octet-stream","Dropbox-API-Arg":argJson({path,mode:"overwrite",mute:true})},body:blob}).then(r=>r.json());
+const dbxDown=path=>dbxCall("https://content.dropboxapi.com/2/files/download",{method:"POST",headers:{"Dropbox-API-Arg":argJson({path})}}).then(r=>r.blob());
+const dbxDelete=async p=>{try{await dbxRpc("files/delete_v2",{path:p})}catch(e){if(!e.notFound)throw e}};
+const jblob=o=>new Blob([JSON.stringify(o)],{type:"application/json"});
+const strip=o=>{const c={...o};delete c._dirty;delete c._rev;delete c._clean;return c};
+const rawDel=(s,id)=>DB.raw(s,"readwrite",o=>o.delete(id));
+const rawPut=(s,v)=>DB.raw(s,"readwrite",o=>o.put(v));
+
+let syncing=false,syncTimer=null;
+function scheduleSync(){if(!DBX.connected()||!navigator.onLine)return;clearTimeout(syncTimer);syncTimer=setTimeout(syncNow,2000)}
+async function syncNow(manual){
+  if(!DBX.connected()){if(manual)alert("Dropboxに未接続です。「設定・同期」から接続してください。");return}
+  if(syncing)return;if(!navigator.onLine){if(manual)alert("オフラインです。電波のある場所で、もう一度試してください。");return}
+  syncing=true;const st=$("#stat");if(st)st.textContent="同期中…";
+  let ok=false;
+  try{
+    // 1) 削除の反映
+    for(const d of await DB.all("dels")){
+      const T=d.tripId;
+      if(d.store==="trips")await dbxDelete(`/trips/${d.rid}`);
+      else if(d.store==="spots"&&T)await dbxDelete(`/trips/${T}/spots/${d.rid}.json`);
+      else if(d.store==="photos"&&T){await dbxDelete(`/trips/${T}/photos/${d.rid}.json`);await dbxDelete(`/trips/${T}/photos/${d.rid}.jpg`)}
+      await rawDel("dels",d.id);
+    }
+    // 2) 送信
+    for(const t of (await DB.all("trips")).filter(x=>x._dirty)){const r=await dbxUp(`/trips/${t.id}/trip.json`,jblob(strip(t)));await rawPut("trips",{...strip(t),_rev:r.rev})}
+    const spotsAll=await DB.all("spots");
+    for(const s of spotsAll.filter(x=>x._dirty)){const r=await dbxUp(`/trips/${s.tripId}/spots/${s.id}.json`,jblob(strip(s)));await rawPut("spots",{...strip(s),_rev:r.rev})}
+    for(const p of (await DB.all("photos")).filter(x=>x._dirty)){
+      const sp=spotsAll.find(s=>s.id===p.spotId);if(!sp)continue;
+      await dbxUp(`/trips/${sp.tripId}/photos/${p.id}.jpg`,p.blob);
+      const meta={id:p.id,spotId:p.spotId,lat:p.lat??null,lng:p.lng??null,date:p.date||null};
+      const r=await dbxUp(`/trips/${sp.tripId}/photos/${p.id}.json`,jblob(meta));
+      await rawPut("photos",{...strip(p),_rev:r.rev});
+    }
+    // 3) 受信
+    let res;try{res=await dbxRpc("files/list_folder",{path:"/trips",recursive:true,limit:2000})}catch(e){if(e.notFound)res={entries:[],has_more:false};else throw e}
+    const ent=[...res.entries];while(res.has_more){res=await dbxRpc("files/list_folder/continue",{cursor:res.cursor});ent.push(...res.entries)}
+    const remote=new Map();
+    for(const e of ent)if(e[".tag"]==="file"&&e.name.endsWith(".json"))remote.set(e.path_lower,e.rev);
+    const spotTrip=new Map((await DB.all("spots")).map(s=>[s.id,s.tripId]));
+    for(const [path,rev] of remote){
+      const m=path.match(/^\/trips\/([^/]+)\/(trip|spots\/([^/]+)|photos\/([^/]+))\.json$/);if(!m)continue;
+      const tid=m[1];
+      if(m[2]==="trip"){const l=await DB.get("trips",tid);if(!l||(l._rev!==rev&&!l._dirty)){const d=JSON.parse(await (await dbxDown(path)).text());await rawPut("trips",{...d,_rev:rev})}}
+      else if(m[3]){const l=await DB.get("spots",m[3]);if(!l||(l._rev!==rev&&!l._dirty)){const d=JSON.parse(await (await dbxDown(path)).text());await rawPut("spots",{...d,_rev:rev});spotTrip.set(d.id,d.tripId)}}
+      else if(m[4]){const l=await DB.get("photos",m[4]);if(!l){
+        const meta=JSON.parse(await (await dbxDown(path)).text());const blob=await dbxDown(path.replace(/\.json$/,".jpg"));
+        await rawPut("photos",{id:meta.id,spotId:meta.spotId,lat:meta.lat,lng:meta.lng,date:meta.date,blob,thumb:await resize(blob,360,.75),_rev:rev})}}
+    }
+    // 4) 相手側で消えたものを端末からも消す(送信済み・未変更のものだけ)
+    for(const t of await DB.all("trips"))if(t._rev&&!t._dirty&&!remote.has(`/trips/${t.id}/trip.json`))await rawDel("trips",t.id);
+    for(const s of await DB.all("spots"))if(s._rev&&!s._dirty&&!remote.has(`/trips/${s.tripId}/spots/${s.id}.json`))await rawDel("spots",s.id);
+    for(const p of await DB.all("photos")){const T=spotTrip.get(p.spotId);if(p._rev&&!p._dirty&&T&&!remote.has(`/trips/${T}/photos/${p.id}.json`))await rawDel("photos",p.id)}
+    localStorage.setItem("dbx_last",new Date().toISOString());ok=true;
+  }catch(e){console.error(e);if(manual)alert("同期できませんでした: "+e.message)}
+  syncing=false;await updateStatus();
+  if(ok&&/^#\/(trip|settings)?\/?/.test(location.hash||"#/")&&!/#\/spot\//.test(location.hash))route();
+}
+function viewSettings(){
+  setHead("設定・同期",`<a href="#/">戻る</a>`);
+  const c=DBX.connected(),last=localStorage.getItem("dbx_last");
+  app.innerHTML=`<div class="card"><h3>Dropbox との同期</h3>
+   <p class="sub">保存先:Dropbox の「アプリ」フォルダの中の、このアプリ専用のフォルダ(Apps/〈アプリ名〉/trips)。ほかのフォルダには、アクセスしません。</p>
+   ${c?`<p>状態:<b>接続済み</b>${last?`<br><span class="sub">最終同期: ${esc(last.replace("T"," ").slice(0,16))}(UTC)</span>`:""}</p>
+     <div class="row"><button class="btn" id="syncBtn">今すぐ同期</button><button class="btn danger" id="disc">接続を解除</button></div>`
+   :`<label>Dropbox アプリキー</label><input id="k" value="${esc(DBX.key())}" placeholder="英数字の文字列" autocapitalize="off" autocorrect="off">
+     <div class="row" style="margin-top:12px"><button class="btn" id="conn">Dropbox に接続</button></div>
+     <div class="note">押すと Dropbox のページに移動します。ログインして「許可」を押すと、このアプリに戻ります。</div>`}
+  </div>`;
+  if(c){$("#syncBtn").onclick=async()=>{await syncNow(true);viewSettings()};$("#disc").onclick=()=>{if(confirm("接続を解除します。端末内のデータは消えません。")){localStorage.removeItem("dbx_tok");viewSettings()}}}
+  else $("#conn").onclick=()=>dbxConnect($("#k").value);
+}
+
 async function updateStatus(){
   const el=$("#stat");if(!el)return;
   let n=0;try{for(const st of["trips","spots","photos","dels"])n+=(await DB.all(st)).filter(x=>st==="dels"||x._dirty).length}catch(e){}
   const off=!navigator.onLine;
-  el.textContent=(off?"オフライン ":"")+(n?`未送信 ${n}件`:"");
+  el.textContent=(off?"オフライン ":"")+(n?`未送信 ${n}件`:(DBX.connected()?"同期済み":""));
   el.style.color=n?"#b3261e":"#6b6b66";
 }
-window.addEventListener("online",updateStatus);window.addEventListener("offline",updateStatus);
+window.addEventListener("online",()=>{updateStatus();scheduleSync()});window.addEventListener("offline",updateStatus);
 window.addEventListener("hashchange",()=>setTimeout(updateStatus,300));
 if("serviceWorker"in navigator)navigator.serviceWorker.register("sw.js").catch(()=>{});
-DB.open().then(route).then(updateStatus);
+$("#stat").style.cursor="pointer";$("#stat").onclick=()=>syncNow(true);
+DB.open().then(dbxHandleReturn).then(route).then(updateStatus).then(()=>scheduleSync());
 </script>
 </body>
 </html>
