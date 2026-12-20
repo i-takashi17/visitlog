@@ -132,6 +132,7 @@ function urlOf(p,thumb){const k=p.id+(thumb?"t":"f");if(!urlCache.has(k))urlCach
 /* ---------- 音声入力 ---------- */
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
 let voiceLang=localStorage.getItem("voiceLang")||"ja-JP";
+let activeStop=null; // いま録音中の停止処理(同時に1つだけ)
 function attachMics(root){
   root.querySelectorAll(".vwrap").forEach(w=>{
     const el=w.querySelector("textarea,input");if(!el||w.querySelector(".mic"))return;
@@ -140,11 +141,12 @@ function attachMics(root){
     let rec=null;
     b.onclick=()=>{
       if(rec){rec.stop();return}
-      rec=new SR();rec.lang=voiceLang;rec.interimResults=false;rec.continuous=true;
+      if(activeStop){activeStop();activeStop=null}
+      rec=new SR();activeStop=()=>{try{rec&&rec.stop()}catch(e){}};rec.lang=voiceLang;rec.interimResults=false;rec.continuous=true;
       rec.onresult=e=>{let t="";for(let i=e.resultIndex;i<e.results.length;i++)if(e.results[i].isFinal)t+=e.results[i][0].transcript;
         if(t){el.value=(el.value?el.value+(el.tagName==="TEXTAREA"?"\n":" "):"")+t}};
       rec.onend=()=>{rec=null;b.classList.remove("on")};
-      rec.onerror=e=>{rec=null;b.classList.remove("on");
+      rec.onerror=e=>{rec=null;b.classList.remove("on");if(e.error==="aborted"||e.error==="no-speech")return;
         const m={"not-allowed":"マイクの使用が許可されていません。ブラウザのアドレスバー付近(または設定)で、このページのマイクを「許可」にしてください。","service-not-allowed":"このブラウザでは音声認識サービスが許可されていません。","no-speech":"音声が聞こえませんでした。もう一度、マイクに向かって話してください。","audio-capture":"マイクが見つかりません。","network":"音声認識のサーバーに接続できませんでした(ネット接続、またはブラウザの制限)。","language-not-supported":"この言語は使えません。"}[e.error]||("音声入力でエラー: "+e.error);
         alert(m)};
       try{rec.start();b.classList.add("on")}catch(err){rec=null;alert("音声入力を開始できませんでした: "+err.message)}
