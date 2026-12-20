@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>訪問ログ</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" href="icon-192.png">
+<meta name="theme-color" content="#1f5fbf">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="訪問ログ">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+:root{--bg:#f6f6f4;--card:#fff;--ink:#222;--sub:#6b6b66;--acc:#1f5fbf;--line:#e2e2dd}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,"Hiragino Sans",sans-serif;background:var(--bg);color:var(--ink);font-size:16px}
+header{position:sticky;top:0;z-index:20;background:#fff;border-bottom:1px solid var(--line);padding:10px 14px;display:flex;gap:10px;align-items:center}
+header h1{font-size:17px;margin:0;flex:1}
+header a,.btn{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:9px 14px;font-size:15px;text-decoration:none;cursor:pointer;display:inline-block}
+.btn.ghost{background:#fff;color:var(--acc);border:1px solid var(--acc)}
+.btn.danger{background:#fff;color:#b3261e;border:1px solid #b3261e}
+.btn.sm{padding:6px 10px;font-size:13px}
+main{max-width:860px;margin:0 auto;padding:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
+.card h3{margin:0 0 4px;font-size:17px}
+.sub{color:var(--sub);font-size:13px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.tag{background:#eef3fb;color:var(--acc);border-radius:99px;padding:2px 10px;font-size:12px}
+label{display:block;font-size:13px;color:var(--sub);margin:12px 0 4px}
+input,select,textarea{width:100%;font-size:16px;padding:9px;border:1px solid #cfcfc8;border-radius:8px;background:#fff;font-family:inherit}
+textarea{min-height:90px}
+.vwrap{position:relative}
+.mic{position:absolute;right:6px;top:6px;border:1px solid var(--line);background:#fff;border-radius:99px;width:34px;height:34px;font-size:16px;cursor:pointer}
+.mic.on{background:#b3261e;color:#fff}
+.thumbs{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:6px;margin-top:8px}
+.thumbs div{position:relative}
+.thumbs img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px;display:block;cursor:pointer}
+.thumbs .x{position:absolute;top:3px;right:3px;background:rgba(0,0,0,.6);color:#fff;border:0;border-radius:99px;width:22px;height:22px;font-size:12px;cursor:pointer}
+#map{height:62vh;border-radius:12px;border:1px solid var(--line)}
+.note{background:#fff8e1;border:1px solid #f0dc9a;border-radius:8px;padding:8px 10px;font-size:12.5px;margin-top:6px}
+.tabs{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
+#slide{position:fixed;inset:0;background:#111;color:#fff;z-index:100;display:none;flex-direction:column}
+#slide .body{flex:1;display:flex;align-items:center;justify-content:center;padding:20px;overflow:auto;text-align:center}
+#slide img{max-width:92vw;max-height:70vh;border-radius:6px}
+#slide .bar{display:flex;gap:10px;justify-content:center;padding:12px}
+#printarea{display:none}
+@media print{
+  header,main,#slide{display:none!important}
+  #printarea{display:block}
+  .pg{page-break-after:always;padding:10mm}
+  .pg h2{margin:0 0 4mm}
+  .pg img{width:60mm;height:45mm;object-fit:cover;margin:0 3mm 3mm 0;border-radius:2mm}
+}
+</style>
+</head>
+<body>
+<header><h1 id="ttl">訪問ログ</h1><span id="stat" class="sub"></span><span id="hbtns"></span></header>
+<main id="app"></main>
+<div id="slide"><div class="body" id="sbody"></div><div class="bar"><button class="btn ghost" id="sprev">◀</button><button class="btn ghost" id="sclose">閉じる</button><button class="btn ghost" id="snext">▶</button></div></div>
+<div id="printarea"></div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/pptxgenjs@3.12.0/dist/pptxgen.bundle.js"></script>
+<script>
+"use strict";
+/* ---------- 小さな道具 ---------- */
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
+const CATS=["工場","展示会","美術館","劇場","観光地","その他"];
+
+/* ---------- 保存(IndexedDB。のちに Dropbox 保存へ差し替え) ---------- */
+const DB=(()=>{
+  let db;
+  const open=()=>new Promise((res,rej)=>{
+    const r=indexedDB.open("visitlog",2);
+    r.onupgradeneeded=()=>{const d=r.result;["trips","spots","photos","dels"].forEach(n=>{if(!d.objectStoreNames.contains(n))d.createObjectStore(n,{keyPath:"id"})});};
+    r.onsuccess=()=>{db=r.result;db.onversionchange=()=>{db.close();location.reload()};res()};r.onerror=()=>rej(r.error);
+    r.onblocked=()=>{const m=document.getElementById("app");if(m)m.innerHTML='<div class="card">アプリを更新できません。この「訪問ログ」を開いている<b>ほかのタブやウィンドウをすべて閉じて</b>、再読み込みしてください。</div>'};
+  });
+  const tx=(s,m,f)=>new Promise((res,rej)=>{const t=db.transaction(s,m);const r=f(t.objectStore(s));t.oncomplete=()=>res(r.result);t.onerror=()=>rej(t.error)});
+  return{open,
+    all:s=>tx(s,"readonly",o=>o.getAll()),
+    get:(s,id)=>tx(s,"readonly",o=>o.get(id)),
+    put:(s,v)=>tx(s,"readwrite",o=>o.put(s==="dels"||v._clean?v:{...v,_dirty:1})),
+    del:async(s,id)=>{await tx(s,"readwrite",o=>o.delete(id));if(s!=="dels")await tx("dels","readwrite",o=>o.put({id:s+":"+id,store:s,rid:id,at:Date.now()}))}};
+})();
+
+/* ---------- 写真:縮小・EXIF(GPS/日時) ---------- */
+function readExif(buf){
+  const v=new DataView(buf);const out={};
+  if(v.getUint16(0)!==0xFFD8)return out;
+  let o=2;
+  while(o<v.byteLength-4){
+    const m=v.getUint16(o);const len=v.getUint16(o+2);
+    if(m===0xFFE1&&v.getUint32(o+4)===0x45786966){
+      const t=o+10;const le=v.getUint16(t)===0x4949;
+      const g16=p=>v.getUint16(p,le),g32=p=>v.getUint32(p,le);
+      const ifd=(p,cb)=>{const n=g16(p);for(let i=0;i<n;i++){const e=p+2+i*12;cb(g16(e),g16(e+2),g32(e+4),e+8)}};
+      const rat=p=>g32(p)/g32(p+4);
+      const dms=(p)=>rat(p)+rat(p+8)/60+rat(p+16)/3600;
+      let gps=null,exifP=null;
+      ifd(t+g32(t+4),(tag,ty,cnt,vp)=>{if(tag===0x8825)gps=t+g32(vp);if(tag===0x8769)exifP=t+g32(vp)});
+      if(exifP)ifd(exifP,(tag,ty,cnt,vp)=>{if(tag===0x9003){const p=t+g32(vp);let s="";for(let i=0;i<19;i++)s+=String.fromCharCode(v.getUint8(p+i));out.date=s.replace(/^(\d{4}):(\d\d):(\d\d) /,"$1-$2-$3T")}});
+      if(gps){let la,lo,lr="N",nr="E";
+        ifd(gps,(tag,ty,cnt,vp)=>{
+          if(tag===1)lr=String.fromCharCode(v.getUint8(vp));
+          if(tag===3)nr=String.fromCharCode(v.getUint8(vp));
+          if(tag===2)la=dms(t+g32(vp));
+          if(tag===4)lo=dms(t+g32(vp));});
+        if(la!=null&&lo!=null){out.lat=lr==="S"?-la:la;out.lng=nr==="W"?-lo:lo}}
+      return out;
+    }
+    if((m&0xFF00)!==0xFF00)break;
+    o+=2+len;
+  }
+  return out;
+}
+async function resize(blobOrFile,max,q){
+  const bmp=await createImageBitmap(blobOrFile,{imageOrientation:"from-image"});
+  const k=Math.min(1,max/Math.max(bmp.width,bmp.height));
+  const c=document.createElement("canvas");c.width=Math.round(bmp.width*k);c.height=Math.round(bmp.height*k);
+  c.getContext("2d").drawImage(bmp,0,0,c.width,c.height);
+  return new Promise(r=>c.toBlob(r,"image/jpeg",q));
+}
+const blobToDataURL=b=>new Promise(r=>{const f=new FileReader();f.onload=()=>r(f.result);f.readAsDataURL(b)});
+const urlCache=new Map();
+function urlOf(p,thumb){const k=p.id+(thumb?"t":"f");if(!urlCache.has(k))urlCache.set(k,URL.createObjectURL(thumb?p.thumb:p.blob));return urlCache.get(k)}
+
+/* ---------- 音声入力 ---------- */
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+let voiceLang=localStorage.getItem("voiceLang")||"ja-JP";
+function attachMics(root){
+  root.querySelectorAll(".vwrap").forEach(w=>{
+    const el=w.querySelector("textarea,input");if(!el||w.querySelector(".mic"))return;
+    const b=document.createElement("button");b.type="button";b.className="mic";b.textContent="🎤";b.title="音声で入力";
+    if(!SR){b.disabled=true;b.title="このブラウザは音声入力に未対応(キーボードのマイクを使ってください)"}
+    let rec=null;
+    b.onclick=()=>{
+      if(rec){rec.stop();return}
+      rec=new SR();rec.lang=voiceLang;rec.interimResults=false;rec.continuous=true;
+      rec.onresult=e=>{let t="";for(let i=e.resultIndex;i<e.results.length;i++)if(e.results[i].isFinal)t+=e.results[i][0].transcript;
+        if(t){el.value=(el.value?el.value+(el.tagName==="TEXTAREA"?"\n":" "):"")+t}};
+      rec.onend=()=>{rec=null;b.classList.remove("on")};
+      rec.onerror=e=>{rec=null;b.classList.remove("on");
+        const m={"not-allowed":"マイクの使用が許可されていません。ブラウザのアドレスバー付近(または設定)で、このページのマイクを「許可」にしてください。","service-not-allowed":"このブラウザでは音声認識サービスが許可されていません。","no-speech":"音声が聞こえませんでした。もう一度、マイクに向かって話してください。","audio-capture":"マイクが見つかりません。","network":"音声認識のサーバーに接続できませんでした(ネット接続、またはブラウザの制限)。","language-not-supported":"この言語は使えません。"}[e.error]||("音声入力でエラー: "+e.error);
+        alert(m)};
+      try{rec.start();b.classList.add("on")}catch(err){rec=null;alert("音声入力を開始できませんでした: "+err.message)}
+    };
+    w.appendChild(b);
+  });
+}
+
+/* ---------- 画面 ---------- */
+let map=null;
+const app=$("#app");
+function setHead(t,btns=""){$("#ttl").textContent=t;$("#hbtns").innerHTML=btns}
+const fmtD=s=>s?s.replace("T"," ").slice(0,16):"";
+function route(){
+  if(map){map.remove();map=null}
+  const h=location.hash.slice(1)||"/";const p=h.split("/").filter(Boolean);
+  if(!p.length)return viewTrips();
+  if(p[0]==="trip")return viewTrip(p[1],p[2]||"list");
+  if(p[0]==="spot")return viewSpot(p[1],p[2]);
+  if(p[0]==="map")return viewAllMap();
+  viewTrips();
+}
+window.addEventListener("hashchange",route);
+
+async function viewTrips(){
+  setHead("訪問ログ",`<a href="#/map">地図(全体)</a>`);
+  const trips=(await DB.all("trips")).sort((a,b)=>(b.start||"").localeCompare(a.start||""));
+  const spots=await DB.all("spots");
+  app.innerHTML=`<div class="row" style="margin-bottom:12px"><button class="btn" id="newTrip">＋ 旅行を追加</button>
+   <button class="btn ghost" id="bk">バックアップ書出</button><label class="btn ghost" style="margin:0">読込<input type="file" id="rs" accept=".json" hidden></label></div>
+   <div class="note">試作版:データはこの端末のブラウザ内に保存されます(Dropbox 連携は次の段階)。</div><div style="height:10px"></div>`+
+   (trips.length?trips.map(t=>{const n=spots.filter(s=>s.tripId===t.id).length;
+    return`<a href="#/trip/${t.id}" style="text-decoration:none;color:inherit"><div class="card"><h3>${esc(t.name)}</h3><div class="sub">${esc(t.start||"")}${t.end?" 〜 "+esc(t.end):""} ・ スポット ${n}件</div></div></a>`}).join(""):`<p class="sub">まだ旅行がありません。「＋ 旅行を追加」から始めます。</p>`);
+  $("#newTrip").onclick=()=>tripForm();
+  $("#bk").onclick=backup;$("#rs").onchange=restore;
+}
+function tripForm(t={}){
+  app.innerHTML=`<div class="card"><h3>${t.id?"旅行を編集":"旅行を追加"}</h3>
+  <label>旅行名</label><div class="vwrap"><input id="f_name" value="${esc(t.name||"")}" placeholder="例:2026 深圳 工場視察"></div>
+  <div class="row"><div style="flex:1"><label>開始日</label><input type="date" id="f_start" value="${esc(t.start||"")}"></div><div style="flex:1"><label>終了日</label><input type="date" id="f_end" value="${esc(t.end||"")}"></div></div>
+  <label>全体メモ</label><div class="vwrap"><textarea id="f_note">${esc(t.note||"")}</textarea></div>
+  <div class="row" style="margin-top:14px"><button class="btn" id="ok">保存</button><button class="btn ghost" id="cancel">やめる</button></div></div>`;
+  attachMics(app);
+  $("#cancel").onclick=()=>history.back();
+  $("#ok").onclick=async()=>{const n=$("#f_name").value.trim();if(!n){alert("旅行名を入力してください");return}
+    const v={...t,id:t.id||uid(),name:n,start:$("#f_start").value,end:$("#f_end").value,note:$("#f_note").value};
+    await DB.put("trips",v);location.hash="#/trip/"+v.id};
+}
+async function viewTrip(id,tab){
+  const t=await DB.get("trips",id);if(!t){location.hash="#/";return}
+  setHead(t.name,`<a href="#/">一覧へ</a>`);
+  const spots=(await DB.all("spots")).filter(s=>s.tripId===id).sort((a,b)=>(a.datetime||"").localeCompare(b.datetime||""));
+  const photos=await DB.all("photos");
+  app.innerHTML=`<div class="row" style="margin-bottom:10px"><button class="btn" id="addSpot">＋ スポット追加</button>
+   <button class="btn ghost sm" id="editTrip">旅行を編集</button><button class="btn danger sm" id="delTrip">旅行を削除</button></div>
+   <div class="row" style="margin-bottom:12px"><button class="btn ghost sm" id="slides">スライド表示</button><button class="btn ghost sm" id="pptx">PowerPoint出力</button><button class="btn ghost sm" id="pdf">PDF(印刷)</button></div>
+   <div class="tabs"><a class="btn ${tab==="list"?"":"ghost"} sm" href="#/trip/${id}/list">一覧</a><a class="btn ${tab==="map"?"":"ghost"} sm" href="#/trip/${id}/map">地図</a></div>
+   ${t.note?`<div class="card sub">${esc(t.note).replace(/\n/g,"<br>")}</div>`:""}
+   <div id="tabbody"></div>`;
+  $("#addSpot").onclick=()=>location.hash=`#/spot/new/${id}`;
+  $("#editTrip").onclick=()=>tripForm(t);
+  $("#delTrip").onclick=async()=>{if(!confirm("この旅行と、中のスポット・写真をすべて削除します。よろしいですか?"))return;
+    for(const s of spots){for(const p of photos.filter(p=>p.spotId===s.id))await DB.del("photos",p.id);await DB.del("spots",s.id)}
+    await DB.del("trips",id);location.hash="#/"};
+  $("#slides").onclick=()=>slideshow(t,spots,photos);
+  $("#pptx").onclick=()=>exportPptx(t,spots,photos);
+  $("#pdf").onclick=()=>exportPdf(t,spots,photos);
+  if(tab==="map"){
+    $("#tabbody").innerHTML=`<div id="map"></div>`;drawMap(spots);
+  }else{
+    $("#tabbody").innerHTML=spots.length?spots.map(s=>{const ph=photos.filter(p=>p.spotId===s.id);
+      return`<a href="#/spot/${s.id}" style="text-decoration:none;color:inherit"><div class="card"><div class="row"><span class="tag">${esc(s.category||"")}</span><span class="sub">${fmtD(s.datetime)}</span></div>
+      <h3>${esc(s.name)}</h3><div class="sub">${esc(s.company||"")}${s.lat!=null?" ・ 📍":""} ・ 写真 ${ph.length}枚</div>
+      ${ph.length?`<div class="thumbs">${ph.slice(0,5).map(p=>`<div><img src="${urlOf(p,true)}"></div>`).join("")}</div>`:""}</div></a>`}).join(""):`<p class="sub">スポットがまだありません。</p>`;
+  }
+}
+function drawMap(spots){
+  map=L.map("map");
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:"© OpenStreetMap"}).addTo(map);
+  const pts=spots.filter(s=>s.lat!=null&&s.lng!=null);
+  const b=[];
+  pts.forEach((s,i)=>{const m=L.marker([s.lat,s.lng]).addTo(map);b.push([s.lat,s.lng]);
+    m.bindPopup(`<b>${i+1}. ${esc(s.name)}</b><br>${esc(s.category||"")}<br><a href="#/spot/${s.id}">詳細</a> ・ <a target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${s.lat},${s.lng}">Googleマップで開く</a>`)});
+  if(b.length)map.fitBounds(b,{padding:[30,30],maxZoom:15});else{map.setView([35.68,139.76],4);}
+}
+async function viewAllMap(){
+  setHead("地図(全体)",`<a href="#/">戻る</a>`);
+  app.innerHTML=`<div id="map"></div><p class="sub">位置(GPS)が入っているスポットだけを表示します。</p>`;
+  drawMap(await DB.all("spots"));
+}
+
+/* ---------- スポット ---------- */
+async function viewSpot(id,tripId){
+  let s,photos=[];
+  if(id==="new"){s={id:uid(),tripId,name:"",category:CATS[0],datetime:new Date(Date.now()-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,16),_new:true}}
+  else{s=await DB.get("spots",id);if(!s){location.hash="#/";return}photos=(await DB.all("photos")).filter(p=>p.spotId===id)}
+  const pending=[]; // 未保存の追加写真
+  setHead(s._new?"スポットを追加":"スポット",`<a href="#/trip/${s.tripId}">旅行へ戻る</a>`);
+  const cats=[...new Set([...CATS,s.category].filter(Boolean))];
+  app.innerHTML=`<div class="card">
+   <label>名称</label><div class="vwrap"><input id="f_name" value="${esc(s.name)}"></div>
+   <label>現地語・別名(英語・中国語など。任意)</label><div class="vwrap"><input id="f_local" value="${esc(s.nameLocal||"")}"></div>
+   <div class="row"><div style="flex:1;min-width:140px"><label>種別</label><select id="f_cat">${cats.map(c=>`<option ${c===s.category?"selected":""}>${esc(c)}</option>`).join("")}<option value="__new">＋ 種別を追加…</option></select></div>
+   <div style="flex:1;min-width:180px"><label>日時</label><input type="datetime-local" id="f_dt" value="${esc(s.datetime||"")}"></div></div>
+   <label>会社名・主催・施設</label><div class="vwrap"><input id="f_co" value="${esc(s.company||"")}"></div>
+   <label>商品・展示内容</label><div class="vwrap"><textarea id="f_prod">${esc(s.products||"")}</textarea></div>
+   <label>メモ・感想(🎤で音声入力)</label><div class="vwrap"><textarea id="f_memo">${esc(s.memo||"")}</textarea></div>
+   <div class="row"><label style="margin:12px 0 0">音声の言語</label>
+    <select id="vl" style="width:auto;margin-top:8px"><option value="ja-JP">日本語</option><option value="en-US">English</option><option value="zh-CN">中文</option></select></div>
+   <div class="note">音声入力は、端末のブラウザの音声認識を使います。Apple・Google のサーバーで処理される場合があるため、機密に関わる内容は話さず、必要なら手入力してください。</div>
+   <label>URL</label><input id="f_url" value="${esc(s.url||"")}" placeholder="https://">
+   <label>位置(GPS)</label>
+   <div class="row"><input id="f_lat" style="flex:1;min-width:120px" placeholder="緯度" value="${s.lat??""}"><input id="f_lng" style="flex:1;min-width:120px" placeholder="経度" value="${s.lng??""}">
+   <button class="btn ghost sm" id="here">現在地</button><a class="btn ghost sm" id="gm" target="_blank" rel="noopener">Googleマップ</a></div>
+   <label>写真(撮影 または 選択。何枚でも)</label>
+   <div class="row"><label class="btn ghost sm" style="margin:0">📷 撮影<input type="file" id="cam" accept="image/*" capture="environment" hidden></label>
+   <label class="btn ghost sm" style="margin:0">🖼 選択<input type="file" id="pick" accept="image/*" multiple hidden></label></div>
+   <div class="thumbs" id="th"></div>
+   <div class="row" style="margin-top:16px"><button class="btn" id="ok">保存</button><button class="btn ghost" id="cancel">やめる</button>${s._new?"":`<button class="btn danger" id="del">削除</button>`}</div></div>`;
+  attachMics(app);
+  $("#vl").value=voiceLang;$("#vl").onchange=e=>{voiceLang=e.target.value;localStorage.setItem("voiceLang",voiceLang)};
+  const gmUpd=()=>{const la=$("#f_lat").value,lo=$("#f_lng").value;const q=(la&&lo)?`${la},${lo}`:encodeURIComponent($("#f_name").value);$("#gm").href="https://www.google.com/maps/search/?api=1&query="+q};
+  ["f_lat","f_lng","f_name"].forEach(i=>$("#"+i).addEventListener("input",gmUpd));gmUpd();
+  $("#f_cat").onchange=e=>{if(e.target.value==="__new"){const n=prompt("新しい種別名");if(n){const o=document.createElement("option");o.textContent=n;e.target.insertBefore(o,e.target.lastElementChild);e.target.value=n}else e.target.value=cats[0]}};
+  $("#here").onclick=()=>navigator.geolocation?navigator.geolocation.getCurrentPosition(p=>{$("#f_lat").value=p.coords.latitude.toFixed(6);$("#f_lng").value=p.coords.longitude.toFixed(6);gmUpd()},e=>alert("現在地を取得できませんでした:"+e.message),{enableHighAccuracy:true,timeout:15000}):alert("この端末は位置情報に未対応です");
+  const del=new Set();
+  const drawTh=()=>{$("#th").innerHTML=[...photos.filter(p=>!del.has(p.id)).map(p=>({k:p.id,src:urlOf(p,true)})),...pending.map((p,i)=>({k:"n"+i,src:p.turl}))]
+    .map(x=>`<div><img src="${x.src}"><button class="x" data-k="${x.k}">✕</button></div>`).join("");
+    $("#th").querySelectorAll(".x").forEach(b=>b.onclick=()=>{const k=b.dataset.k;if(k[0]==="n"&&!photos.find(p=>p.id===k)){pending[+k.slice(1)]=null;pending.splice(+k.slice(1),1)}else del.add(k);drawTh()})};
+  drawTh();
+  const addFiles=async fl=>{
+    for(const f of fl){
+      try{
+        const ex=readExif(await f.slice(0,262144).arrayBuffer());
+        const big=await resize(f,2000,.85),th=await resize(f,360,.75);
+        pending.push({id:uid(),blob:big,thumb:th,turl:URL.createObjectURL(th),lat:ex.lat,lng:ex.lng,date:ex.date});
+        if(ex.lat!=null&&!$("#f_lat").value){$("#f_lat").value=ex.lat.toFixed(6);$("#f_lng").value=ex.lng.toFixed(6);gmUpd()}
+        if(ex.date&&s._new&&!pending._d){pending._d=1;$("#f_dt").value=ex.date.slice(0,16)}
+      }catch(e){alert("写真を読み込めませんでした: "+f.name)}
+    }drawTh();
+  };
+  $("#cam").onchange=async e=>{await addFiles([...e.target.files]);e.target.value=""};
+  $("#pick").onchange=async e=>{await addFiles([...e.target.files]);e.target.value=""};
+  $("#cancel").onclick=()=>history.back();
+  if($("#del"))$("#del").onclick=async()=>{if(!confirm("このスポットと写真を削除します。よろしいですか?"))return;
+    for(const p of photos)await DB.del("photos",p.id);await DB.del("spots",s.id);location.hash="#/trip/"+s.tripId};
+  $("#ok").onclick=async()=>{
+    const name=$("#f_name").value.trim();if(!name){alert("名称を入力してください");return}
+    const la=parseFloat($("#f_lat").value),lo=parseFloat($("#f_lng").value);
+    const v={id:s.id,tripId:s.tripId,name,nameLocal:$("#f_local").value,category:$("#f_cat").value,datetime:$("#f_dt").value,company:$("#f_co").value,
+      products:$("#f_prod").value,memo:$("#f_memo").value,url:$("#f_url").value,lat:isNaN(la)?null:la,lng:isNaN(lo)?null:lo};
+    await DB.put("spots",v);
+    for(const id of del)await DB.del("photos",id);
+    for(const p of pending)await DB.put("photos",{id:p.id,spotId:v.id,blob:p.blob,thumb:p.thumb,lat:p.lat,lng:p.lng,date:p.date});
+    location.hash="#/trip/"+v.tripId};
+}
+
+/* ---------- スライド表示 ---------- */
+function slideshow(t,spots,photos){
+  const sl=[{h:t.name,t:`${t.start||""}${t.end?" 〜 "+t.end:""}\nスポット ${spots.length}件`+(t.note?"\n\n"+t.note:"")}];
+  spots.forEach(s=>{const ph=photos.filter(p=>p.spotId===s.id);
+    sl.push({h:s.name,t:[s.category,fmtD(s.datetime),s.company,s.products,s.memo].filter(Boolean).join("\n"),ph:ph[0]});
+    ph.slice(1).forEach(p=>sl.push({h:s.name,t:"",ph:p}))});
+  let i=0;const box=$("#slide"),body=$("#sbody");
+  const show=()=>{const x=sl[i];body.innerHTML=`<div><h1 style="margin:0 0 14px">${esc(x.h)}</h1>${x.ph?`<img src="${urlOf(x.ph)}"><br>`:""}<div style="white-space:pre-wrap;margin-top:12px;opacity:.85">${esc(x.t)}</div><div class="sub" style="margin-top:10px">${i+1} / ${sl.length}</div></div>`};
+  box.style.display="flex";show();
+  $("#snext").onclick=()=>{i=Math.min(sl.length-1,i+1);show()};$("#sprev").onclick=()=>{i=Math.max(0,i-1);show()};$("#sclose").onclick=()=>{box.style.display="none"};
+}
+
+/* ---------- PDF(印刷)・PowerPoint ---------- */
+function exportPdf(t,spots,photos){
+  const pa=$("#printarea");
+  pa.innerHTML=`<div class="pg"><h1>${esc(t.name)}</h1><p>${esc(t.start||"")}${t.end?" 〜 "+esc(t.end):""}</p><p style="white-space:pre-wrap">${esc(t.note||"")}</p>
+   <ol>${spots.map(s=>`<li>${esc(s.name)}(${esc(s.category||"")} ${esc(fmtD(s.datetime))})</li>`).join("")}</ol></div>`+
+   spots.map(s=>{const ph=photos.filter(p=>p.spotId===s.id);
+    return`<div class="pg"><h2>${esc(s.name)}</h2><p>${[s.nameLocal,s.category,fmtD(s.datetime),s.company].filter(Boolean).map(esc).join(" ・ ")}</p>
+     ${s.products?`<p><b>商品・展示:</b> ${esc(s.products).replace(/\n/g,"<br>")}</p>`:""}${s.memo?`<p>${esc(s.memo).replace(/\n/g,"<br>")}</p>`:""}
+     ${s.lat!=null?`<p>位置: ${s.lat.toFixed(5)}, ${s.lng.toFixed(5)}</p>`:""}<div>${ph.slice(0,12).map(p=>`<img src="${urlOf(p,true)}">`).join("")}</div>${ph.length>12?`<p>ほか ${ph.length-12} 枚</p>`:""}</div>`}).join("");
+  setTimeout(()=>window.print(),300);
+}
+async function exportPptx(t,spots,photos){
+  if(typeof PptxGenJS==="undefined"){alert("PowerPoint出力の部品を読み込めませんでした(ネット接続を確認してください)");return}
+  const pp=new PptxGenJS();pp.layout="LAYOUT_WIDE"; // 13.33 x 7.5 in
+  let s0=pp.addSlide();s0.addText(t.name,{x:.6,y:2.2,w:12,h:1.2,fontSize:38,bold:true});
+  s0.addText(`${t.start||""}${t.end?" 〜 "+t.end:""}`,{x:.6,y:3.4,w:12,h:.5,fontSize:18,color:"666666"});
+  if(t.note)s0.addText(t.note,{x:.6,y:4.1,w:12,h:2,fontSize:14,valign:"top"});
+  let s1=pp.addSlide();s1.addText("スポット一覧",{x:.6,y:.3,w:12,h:.7,fontSize:26,bold:true});
+  s1.addText(spots.map((s,i)=>({text:`${i+1}. ${s.name}  (${s.category||""} ${fmtD(s.datetime)})`,options:{breakLine:true}})),{x:.6,y:1.2,w:12,h:5.8,fontSize:14,valign:"top"});
+  for(const s of spots){
+    const ph=photos.filter(p=>p.spotId===s.id);
+    const per=6,pages=Math.max(1,Math.ceil(ph.length/per));
+    for(let pg=0;pg<pages;pg++){
+      const sl=pp.addSlide();
+      sl.addText(s.name+(pages>1?`(${pg+1}/${pages})`:""),{x:.5,y:.25,w:12.3,h:.7,fontSize:26,bold:true});
+      if(pg===0){
+        const info=[s.nameLocal,s.category,fmtD(s.datetime),s.company].filter(Boolean).join(" ・ ");
+        const body=[info,s.products?"商品・展示: "+s.products:"",s.memo||"",s.lat!=null?`位置: ${s.lat.toFixed(5)}, ${s.lng.toFixed(5)}`:""].filter(Boolean).join("\n\n");
+        sl.addText(body,{x:.5,y:1.0,w:4.3,h:6,fontSize:12,valign:"top"});
+      }
+      const chunk=ph.slice(pg*per,pg*per+per);
+      for(let i=0;i<chunk.length;i++){
+        const d=await blobToDataURL(chunk[i].blob);
+        const col=i%2,row=Math.floor(i/2);
+        sl.addImage({data:d,x:5.0+col*4.0,y:1.0+row*2.0,w:3.85,h:1.9,sizing:{type:"contain",w:3.85,h:1.9}});
+      }
+    }
+  }
+  await pp.writeFile({fileName:`${t.name}.pptx`});
+}
+
+/* ---------- バックアップ(試作用) ---------- */
+async function backup(){
+  const [trips,spots,photos]=await Promise.all([DB.all("trips"),DB.all("spots"),DB.all("photos")]);
+  const ps=[];for(const p of photos)ps.push({...p,blob:await blobToDataURL(p.blob),thumb:await blobToDataURL(p.thumb)});
+  const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify({trips,spots,photos:ps})],{type:"application/json"}));
+  a.download="訪問ログ_バックアップ.json";a.click();
+}
+async function restore(e){
+  const f=e.target.files[0];if(!f)return;const d=JSON.parse(await f.text());
+  const toB=u=>fetch(u).then(r=>r.blob());
+  for(const t of d.trips)await DB.put("trips",t);for(const s of d.spots)await DB.put("spots",s);
+  for(const p of d.photos)await DB.put("photos",{...p,blob:await toB(p.blob),thumb:await toB(p.thumb)});
+  alert("読み込みました");route();
+}
+
+async function updateStatus(){
+  const el=$("#stat");if(!el)return;
+  let n=0;try{for(const st of["trips","spots","photos","dels"])n+=(await DB.all(st)).filter(x=>st==="dels"||x._dirty).length}catch(e){}
+  const off=!navigator.onLine;
+  el.textContent=(off?"オフライン ":"")+(n?`未送信 ${n}件`:"");
+  el.style.color=n?"#b3261e":"#6b6b66";
+}
+window.addEventListener("online",updateStatus);window.addEventListener("offline",updateStatus);
+window.addEventListener("hashchange",()=>setTimeout(updateStatus,300));
+if("serviceWorker"in navigator)navigator.serviceWorker.register("sw.js").catch(()=>{});
+DB.open().then(route).then(updateStatus);
+</script>
+</body>
+</html>
