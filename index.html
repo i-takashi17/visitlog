@@ -270,7 +270,12 @@ async function viewSpot(id,tripId){
    <label>URL</label><input id="f_url" value="${esc(s.url||"")}" placeholder="https://">
    <label>位置(GPS)</label>
    <div class="row"><input id="f_lat" style="flex:1;min-width:120px" placeholder="緯度" value="${s.lat??""}"><input id="f_lng" style="flex:1;min-width:120px" placeholder="経度" value="${s.lng??""}">
-   <button class="btn ghost sm" id="here">現在地</button><a class="btn ghost sm" id="gm" target="_blank" rel="noopener">Googleマップ</a></div>
+   <button class="btn ghost sm" id="here">現在地</button><button class="btn ghost sm" id="pickmap">地図で指定</button><a class="btn ghost sm" id="gm" target="_blank" rel="noopener">Googleマップ</a></div>
+   <div class="sub" id="gpsmsg" style="margin-top:6px">緯度の欄に「35.6812, 139.7671」のように貼り付けると、緯度・経度に自動で分かれます。</div>
+   <div id="pmodal" style="display:none;position:fixed;inset:0;z-index:110;background:#fff;flex-direction:column;isolation:isolate">
+    <div style="padding:10px 14px;border-bottom:1px solid var(--line)"><b>地図をタップして位置を指定</b><div class="sub" id="pmsg">ピンはドラッグで微調整できます。</div></div>
+    <div id="pmap" style="flex:1"></div>
+    <div class="row" style="padding:10px 14px;border-top:1px solid var(--line)"><button class="btn" id="pmok" disabled>この位置にする</button><button class="btn ghost" id="pmcancel">キャンセル</button></div></div>
    <label>写真(撮影 または 選択。何枚でも)</label>
    <div class="row"><label class="btn ghost sm" style="margin:0">📷 撮影<input type="file" id="cam" accept="image/*" capture="environment" hidden></label>
    <label class="btn ghost sm" style="margin:0">🖼 選択<input type="file" id="pick" accept="image/*" multiple hidden></label></div>
@@ -281,22 +286,66 @@ async function viewSpot(id,tripId){
   const gmUpd=()=>{const la=$("#f_lat").value,lo=$("#f_lng").value;const q=(la&&lo)?`${la},${lo}`:encodeURIComponent($("#f_name").value);$("#gm").href="https://www.google.com/maps/search/?api=1&query="+q};
   ["f_lat","f_lng","f_name"].forEach(i=>$("#"+i).addEventListener("input",gmUpd));gmUpd();
   $("#f_cat").onchange=e=>{if(e.target.value==="__new"){const n=prompt("新しい種別名");if(n){const o=document.createElement("option");o.textContent=n;e.target.insertBefore(o,e.target.lastElementChild);e.target.value=n}else e.target.value=cats[0]}};
-  $("#here").onclick=()=>navigator.geolocation?navigator.geolocation.getCurrentPosition(p=>{$("#f_lat").value=p.coords.latitude.toFixed(6);$("#f_lng").value=p.coords.longitude.toFixed(6);gmUpd()},e=>alert("現在地を取得できませんでした:"+e.message),{enableHighAccuracy:true,timeout:15000}):alert("この端末は位置情報に未対応です");
+  const gmsg=t=>{$("#gpsmsg").textContent=t};
+  const okLL=(la,lo)=>Number.isFinite(la)&&Number.isFinite(lo)&&Math.abs(la)<=90&&Math.abs(lo)<=180;
+  const chkLL=()=>{const a=$("#f_lat").value.trim(),b=$("#f_lng").value.trim();if(!a&&!b)return;
+    if(a&&b&&!okLL(parseFloat(a),parseFloat(b)))gmsg("⚠ 緯度は−90〜90、経度は−180〜180の数字で入力してください。(緯度と経度が逆の可能性もあります)")};
+  /* 手入力:「35.68, 139.76」を貼り付けたら2つの欄に分ける */
+  const splitLL=()=>{const m=$("#f_lat").value.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,，、\s]\s*(-?\d+(?:\.\d+)?)\s*$/);
+    if(m){$("#f_lat").value=m[1];$("#f_lng").value=m[2];gmsg("貼り付けた値を、緯度・経度に分けました。");gmUpd()}};
+  $("#f_lat").addEventListener("input",splitLL);
+  ["f_lat","f_lng"].forEach(i=>$("#"+i).addEventListener("change",chkLL));
+  /* 現在地 */
+  $("#here").onclick=()=>{
+    if(!navigator.geolocation){gmsg("この端末は位置情報に未対応です。");return}
+    const b=$("#here");b.disabled=true;b.textContent="取得中…";gmsg("現在地を取得しています(最大15秒)…");
+    navigator.geolocation.getCurrentPosition(p=>{b.disabled=false;b.textContent="現在地";
+      $("#f_lat").value=p.coords.latitude.toFixed(6);$("#f_lng").value=p.coords.longitude.toFixed(6);gmUpd();
+      gmsg("現在地を入れました(誤差およそ"+Math.round(p.coords.accuracy)+"m)。")},
+    e=>{b.disabled=false;b.textContent="現在地";
+      gmsg(e.code===1?"位置情報が許可されていません。iPhoneの「設定」→「プライバシーとセキュリティ」→「位置情報サービス」→「Safari」(ホーム画面から使う場合は「Safariのウェブサイト」)を「このAppの使用中のみ許可」にしてください。":
+        e.code===3?"現在地の取得に時間がかかりました。電波の良い場所で、もう一度お試しください。":"現在地を取得できませんでした:"+e.message)},
+    {enableHighAccuracy:true,timeout:15000})};
+  /* 地図で指定 */
+  let pm=null,pmk=null;
+  const pmSet=(la,lo)=>{if(pmk)pmk.setLatLng([la,lo]);else{pmk=L.marker([la,lo],{draggable:true}).addTo(pm);pmk.on("dragend",()=>{const q=pmk.getLatLng();$("#pmsg").textContent="位置:"+q.lat.toFixed(6)+", "+q.lng.toFixed(6)})}
+    $("#pmsg").textContent="位置:"+la.toFixed(6)+", "+lo.toFixed(6);$("#pmok").disabled=false};
+  const pmClose=()=>{if(pm){pm.remove();pm=null;pmk=null}$("#pmodal").style.display="none"};
+  $("#pickmap").onclick=async()=>{
+    if(typeof L==="undefined"){gmsg("地図の部品を読み込めませんでした(電波がない可能性があります)。緯度・経度を手入力してください。");return}
+    $("#pmodal").style.display="flex";$("#pmok").disabled=true;$("#pmsg").textContent="ピンはドラッグで微調整できます。";
+    pm=L.map("pmap");
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:"© OpenStreetMap"}).addTo(pm);
+    const la=parseFloat($("#f_lat").value),lo=parseFloat($("#f_lng").value);
+    if(okLL(la,lo)){pm.setView([la,lo],16);pmSet(la,lo)}
+    else{const others=(await DB.all("spots")).filter(x=>x.tripId===s.tripId&&x.id!==s.id&&x.lat!=null&&x.lng!=null).map(x=>[x.lat,x.lng]);
+      if(others.length)pm.fitBounds(others,{padding:[30,30],maxZoom:14});else pm.setView([35.68,139.76],4)}
+    pm.on("click",e=>pmSet(e.latlng.lat,e.latlng.lng));
+    setTimeout(()=>pm&&pm.invalidateSize(),50)};
+  $("#pmok").onclick=()=>{const q=pmk.getLatLng();$("#f_lat").value=q.lat.toFixed(6);$("#f_lng").value=q.lng.toFixed(6);gmUpd();gmsg("地図で指定した位置を入れました。");pmClose()};
+  $("#pmcancel").onclick=pmClose;
   const del=new Set();
   const drawTh=()=>{$("#th").innerHTML=[...photos.filter(p=>!del.has(p.id)).map(p=>({k:p.id,src:urlOf(p,true)})),...pending.map((p,i)=>({k:"n"+i,src:p.turl}))]
     .map(x=>`<div><img src="${x.src}"><button class="x" data-k="${x.k}">✕</button></div>`).join("");
     $("#th").querySelectorAll(".x").forEach(b=>b.onclick=()=>{const k=b.dataset.k;if(k[0]==="n"&&!photos.find(p=>p.id===k)){pending[+k.slice(1)]=null;pending.splice(+k.slice(1),1)}else del.add(k);drawTh()})};
   drawTh();
   const addFiles=async fl=>{
+    let withGps=0,total=0,used=false;
     for(const f of fl){
       try{
         const ex=readExif(await f.slice(0,262144).arrayBuffer());
         const big=await resize(f,2000,.85),th=await resize(f,360,.75);
         pending.push({id:uid(),blob:big,thumb:th,turl:URL.createObjectURL(th),lat:ex.lat,lng:ex.lng,date:ex.date});
-        if(ex.lat!=null&&!$("#f_lat").value){$("#f_lat").value=ex.lat.toFixed(6);$("#f_lng").value=ex.lng.toFixed(6);gmUpd()}
+        total++;if(ex.lat!=null)withGps++;
+        if(ex.lat!=null&&!$("#f_lat").value){$("#f_lat").value=ex.lat.toFixed(6);$("#f_lng").value=ex.lng.toFixed(6);gmUpd();used=true}
         if(ex.date&&s._new&&!pending._d){pending._d=1;$("#f_dt").value=ex.date.slice(0,16)}
       }catch(e){alert("写真を読み込めませんでした: "+f.name)}
     }drawTh();
+    if(total){
+      if(withGps===0)gmsg("写真 "+total+"枚に位置情報がありませんでした。写真を選ぶ画面の左下「オプション」で「位置情報」をオンにすると入る場合があります(撮影時に位置情報がオフだった写真は入りません)。「現在地」「地図で指定」「手入力」もお使いください。");
+      else if(used)gmsg("写真 "+total+"枚中 "+withGps+"枚に位置情報があり、1枚目の位置を入れました。");
+      else gmsg("写真 "+total+"枚中 "+withGps+"枚に位置情報がありましたが、位置は入力済みのため上書きしませんでした。");
+    }
   };
   $("#cam").onchange=async e=>{await addFiles([...e.target.files]);e.target.value=""};
   $("#pick").onchange=async e=>{await addFiles([...e.target.files]);e.target.value=""};
