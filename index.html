@@ -534,6 +534,19 @@ const strip=o=>{const c={...o};delete c._dirty;delete c._rev;delete c._clean;ret
 const rawDel=(s,id)=>DB.raw(s,"readwrite",o=>o.delete(id));
 const rawPut=(s,v)=>DB.raw(s,"readwrite",o=>o.put(v));
 
+/* 送信後の記録: 送信中に変更・削除されていたら、それを残して true(もう一度送る)を返す */
+async function markSent(store,sent,rev,tripId){
+  let again=false,gone=false;
+  await DB.raw(store,"readwrite",o=>{const q=o.get(sent.id);q.onsuccess=()=>{const n=q.result;
+    if(!n){gone=again=true;return}
+    if(JSON.stringify(strip(n))===JSON.stringify(strip(sent)))o.put({...strip(n),_rev:rev});
+    else{o.put({...n,_rev:rev,_dirty:1});again=true}};return q});
+  if(gone)await rawPut("dels",{id:store+":"+sent.id,store,rid:sent.id,at:Date.now(),tripId});
+  return again;
+}
+/* 受信の記録: 受信中に端末側で変更・削除されていたら、上書きしない */
+const putReceived=(store,v,had)=>DB.raw(store,"readwrite",o=>{const q=o.get(v.id);q.onsuccess=()=>{const n=q.result;if(n?!n._dirty:!had)o.put(v)};return q});
+
 let syncing=false,syncTimer=null;
 function scheduleSync(){if(!DBX.connected()||!navigator.onLine)return;clearTimeout(syncTimer);syncTimer=setTimeout(syncNow,2000)}
 async function syncNow(manual){
@@ -552,17 +565,15 @@ async function syncNow(manual){
     }
     // 2) 送信
     for(const t of (await DB.all("trips")).filter(x=>x._dirty)){const r=await dbxUp(`/trips/${t.id}/trip.json`,jblob(strip(t)));
-      const n=await DB.get("trips",t.id);if(!n)continue;
-      if(JSON.stringify(strip(n))===JSON.stringify(strip(t)))await rawPut("trips",{...strip(t),_rev:r.rev});
-      else{await rawPut("trips",{...n,_rev:r.rev,_dirty:1});again=true}} // 送信中に変更された分は残して、もう一度送る
+      if(await markSent("trips",t,r.rev,t.id))again=true}
     const spotsAll=await DB.all("spots");
-    for(const s of spotsAll.filter(x=>x._dirty)){const r=await dbxUp(`/trips/${s.tripId}/spots/${s.id}.json`,jblob(strip(s)));await rawPut("spots",{...strip(s),_rev:r.rev})}
+    for(const s of spotsAll.filter(x=>x._dirty)){const r=await dbxUp(`/trips/${s.tripId}/spots/${s.id}.json`,jblob(strip(s)));if(await markSent("spots",s,r.rev,s.tripId))again=true}
     for(const p of (await DB.all("photos")).filter(x=>x._dirty)){
       const sp=spotsAll.find(s=>s.id===p.spotId);if(!sp)continue;
       await dbxUp(`/trips/${sp.tripId}/photos/${p.id}.jpg`,p.blob);
       const meta={id:p.id,spotId:p.spotId,lat:p.lat??null,lng:p.lng??null,date:p.date||null};
       const r=await dbxUp(`/trips/${sp.tripId}/photos/${p.id}.json`,jblob(meta));
-      await rawPut("photos",{...strip(p),_rev:r.rev});
+      if(await markSent("photos",p,r.rev,sp.tripId))again=true;
     }
     // 3) 受信
     let res;try{res=await dbxRpc("files/list_folder",{path:"/trips",recursive:true,limit:2000})}catch(e){if(e.notFound)res={entries:[],has_more:false};else throw e}
@@ -573,8 +584,8 @@ async function syncNow(manual){
     for(const [path,rev] of remote){
       const m=path.match(/^\/trips\/([^/]+)\/(trip|spots\/([^/]+)|photos\/([^/]+))\.json$/);if(!m)continue;
       const tid=m[1];
-      if(m[2]==="trip"){const l=await DB.get("trips",tid);if(!l||(l._rev!==rev&&!l._dirty)){const d=JSON.parse(await (await dbxDown(path)).text());await rawPut("trips",{...d,_rev:rev})}}
-      else if(m[3]){const l=await DB.get("spots",m[3]);if(!l||(l._rev!==rev&&!l._dirty)){const d=JSON.parse(await (await dbxDown(path)).text());await rawPut("spots",{...d,_rev:rev});spotTrip.set(d.id,d.tripId)}}
+      if(m[2]==="trip"){const l=await DB.get("trips",tid);if(!l||(l._rev!==rev&&!l._dirty)){const d=JSON.parse(await (await dbxDown(path)).text());await putReceived("trips",{...d,_rev:rev},!!l)}}
+      else if(m[3]){const l=await DB.get("spots",m[3]);if(!l||(l._rev!==rev&&!l._dirty)){const d=JSON.parse(await (await dbxDown(path)).text());await putReceived("spots",{...d,_rev:rev},!!l);spotTrip.set(d.id,d.tripId)}}
       else if(m[4]){const l=await DB.get("photos",m[4]);if(!l){
         const meta=JSON.parse(await (await dbxDown(path)).text());const blob=await dbxDown(path.replace(/\.json$/,".jpg"));
         await rawPut("photos",{id:meta.id,spotId:meta.spotId,lat:meta.lat,lng:meta.lng,date:meta.date,blob,thumb:await resize(blob,360,.75),_rev:rev})}}
