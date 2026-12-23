@@ -39,6 +39,19 @@ textarea{min-height:90px}
 .thumbs div{position:relative}
 .thumbs img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px;display:block;cursor:pointer}
 .thumbs .x{position:absolute;top:3px;right:3px;background:rgba(0,0,0,.6);color:#fff;border:0;border-radius:99px;width:22px;height:22px;font-size:12px;cursor:pointer}
+.trip{display:flex;gap:12px;align-items:center;text-decoration:none;color:inherit;padding:10px 12px;border-bottom:1px solid var(--line)}
+.trip:last-child{border-bottom:0}
+.trip:active{background:#eef3fb}
+.trips{padding:0;overflow:hidden}
+.ticon{width:64px;height:64px;flex:none;border-radius:10px;background:#e6edf8;display:grid;place-items:center;font-size:28px;overflow:hidden}
+.ticon img{width:100%;height:100%;object-fit:cover;display:block}
+.trip .tb{flex:1;min-width:0}.trip h3{margin:0 0 2px;font-size:17px;overflow-wrap:anywhere}
+.trip .go{color:var(--sub);font-size:20px}
+#icons{position:fixed;inset:0;z-index:90;background:rgba(0,0,0,.5);display:none;align-items:center;justify-content:center;padding:16px}
+#icons .box{background:#fff;border-radius:12px;padding:16px;width:min(560px,100%);max-height:90vh;display:flex;flex-direction:column;gap:10px}
+#icons .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:8px;overflow:auto;min-height:0}
+#icons .grid button{border:0;padding:0;background:none;cursor:pointer;border-radius:8px}
+#icons .grid img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px;display:block}
 #map{height:62vh;border-radius:12px;border:1px solid var(--line)}
 .note{background:#fff8e1;border:1px solid #f0dc9a;border-radius:8px;padding:8px 10px;font-size:12.5px;margin-top:6px}
 .tabs{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
@@ -48,7 +61,7 @@ textarea{min-height:90px}
 #slide .bar{display:flex;gap:10px;justify-content:center;padding:12px}
 #printarea{display:none}
 @media print{
-  header,main,#slide{display:none!important}
+  header,main,#slide,#icons{display:none!important}
   #printarea{display:block}
   .pg{page-break-after:always;padding:10mm}
   .pg h2{margin:0 0 4mm}
@@ -60,6 +73,7 @@ textarea{min-height:90px}
 <header><h1 id="ttl">訪問ログ</h1><span id="stat" class="sub"></span><span id="hbtns"></span></header>
 <main id="app"></main>
 <div id="slide"><div class="body" id="sbody"></div><div class="bar"><button class="btn ghost" id="sprev">◀</button><button class="btn ghost" id="sclose">閉じる</button><button class="btn ghost" id="snext">▶</button></div></div>
+<div id="icons"></div>
 <div id="printarea"></div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/pptxgenjs@3.12.0/dist/pptxgen.bundle.js"></script>
@@ -137,6 +151,37 @@ const blobToDataURL=b=>new Promise(r=>{const f=new FileReader();f.onload=()=>r(f
 const urlCache=new Map();
 function urlOf(p,thumb){const k=p.id+(thumb?"t":"f");if(!urlCache.has(k))urlCache.set(k,URL.createObjectURL(thumb?p.thumb:p.blob));return urlCache.get(k)}
 
+/* ---------- 旅行のアイコン(縮小した画像を旅行の情報に入れて保存。Dropboxにも一緒に同期される) ---------- */
+async function squareIcon(blob){
+  const bmp=await createImageBitmap(blob,{imageOrientation:"from-image"});
+  const n=Math.min(bmp.width,bmp.height),z=Math.min(240,n);
+  const c=document.createElement("canvas");c.width=c.height=z;
+  c.getContext("2d").drawImage(bmp,(bmp.width-n)/2,(bmp.height-n)/2,n,n,0,0,z,z);
+  return c.toDataURL("image/jpeg",.8);
+}
+const tripPhotos=(id,spots,photos)=>spots.filter(s=>s.tripId===id).sort((a,b)=>(a.datetime||"").localeCompare(b.datetime||"")).flatMap(s=>photos.filter(p=>p.spotId===s.id));
+function iconHtml(t,ph){ // 選んだ画像 → なければ最初の写真 → なければ絵柄
+  const src=/^data:image\//.test(t.icon||"")?t.icon:ph.length?urlOf(ph[0],true):"";
+  return`<div class="ticon">${src?`<img src="${esc(src)}" alt="">`:"🧳"}</div>`;
+}
+function iconPicker(t,ph){
+  const box=$("#icons"),close=()=>{box.style.display="none";box.innerHTML=""};
+  const save=async icon=>{
+    const v=await DB.get("trips",t.id);if(!v){close();return}
+    if(icon)v.icon=icon;else delete v.icon;
+    try{await DB.put("trips",v)}catch(e){alert("アイコンを保存できませんでした: "+(e&&e.message||e));return}
+    close();route();updateStatus()};
+  const use=async(blob,name)=>{let d;try{d=await squareIcon(blob)}catch(e){alert("写真を読み込めませんでした"+(name?": "+name:""));return}await save(d)};
+  box.innerHTML=`<div class="box" role="dialog" aria-label="旅行のアイコンを選ぶ"><b>旅行のアイコンを選ぶ</b>
+   ${ph.length?`<div class="grid">${ph.map((p,i)=>`<button type="button" data-i="${i}" aria-label="写真${i+1}をアイコンにする"><img loading="lazy" src="${urlOf(p,true)}" alt=""></button>`).join("")}</div>`:`<div class="sub">この旅行には、まだ写真がありません。下のボタンから写真をアップできます。</div>`}
+   <div class="row"><label class="btn" style="margin:0">別の写真をアップ<input type="file" id="iconfile" accept="image/*" hidden></label>${t.icon?`<button class="btn ghost" id="iconreset">元に戻す</button>`:""}<button class="btn ghost" id="iconclose">閉じる</button></div></div>`;
+  box.style.display="flex";
+  box.querySelectorAll("[data-i]").forEach(b=>b.onclick=()=>use(ph[+b.dataset.i].thumb));
+  $("#iconfile").onchange=e=>{const f=e.target.files[0];if(f)use(f,f.name)};
+  if($("#iconreset"))$("#iconreset").onclick=()=>save(null);
+  $("#iconclose").onclick=close;
+}
+
 /* ---------- 音声入力 ---------- */
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
 let voiceLang=localStorage.getItem("voiceLang")||"ja-JP";
@@ -164,11 +209,12 @@ function attachMics(root){
 }
 
 /* ---------- 画面 ---------- */
-let map=null;
+let map=null,editing=false; // editing: 旅行の入力中は、同期が終わっても画面を描き直さない
 const app=$("#app");
 function setHead(t,btns=""){$("#ttl").textContent=t;$("#hbtns").innerHTML=btns}
 const fmtD=s=>s?s.replace("T"," ").slice(0,16):"";
 function route(){
+  editing=false;
   if(map){map.remove();map=null}
   const h=location.hash.slice(1)||"/";const p=h.split("/").filter(Boolean);
   if(!p.length)return viewTrips();
@@ -178,45 +224,49 @@ function route(){
   if(p[0]==="settings")return viewSettings();
   viewTrips();
 }
-window.addEventListener("hashchange",route);
+window.addEventListener("hashchange",()=>{$("#icons").style.display="none";route()});
 
 async function viewTrips(){
   setHead("訪問ログ",`<a href="#/settings">設定・同期</a> <a href="#/map">地図</a>`);
   const trips=(await DB.all("trips")).sort((a,b)=>(b.start||"").localeCompare(a.start||""));
-  const spots=await DB.all("spots");
+  const spots=await DB.all("spots"),photos=await DB.all("photos");
+  if(editing)return;
   app.innerHTML=`<div class="row" style="margin-bottom:12px"><button class="btn" id="newTrip">＋ 旅行を追加</button>
-   <button class="btn ghost" id="bk">バックアップ書出</button><label class="btn ghost" style="margin:0">読込<input type="file" id="rs" accept=".json" hidden></label></div>
-   <div class="note">試作版:データはこの端末のブラウザ内に保存されます(Dropbox 連携は次の段階)。</div><div style="height:10px"></div>`+
-   (trips.length?trips.map(t=>{const n=spots.filter(s=>s.tripId===t.id).length;
-    return`<a href="#/trip/${t.id}" style="text-decoration:none;color:inherit"><div class="card"><h3>${esc(t.name)}</h3><div class="sub">${esc(t.start||"")}${t.end?" 〜 "+esc(t.end):""} ・ スポット ${n}件</div></div></a>`}).join(""):`<p class="sub">まだ旅行がありません。「＋ 旅行を追加」から始めます。</p>`);
+   <button class="btn ghost" id="bk">バックアップ書出</button><label class="btn ghost" style="margin:0">読込<input type="file" id="rs" accept=".json" hidden></label></div>`+
+   (trips.length?`<div class="card trips">`+trips.map(t=>{const n=spots.filter(s=>s.tripId===t.id).length;
+    return`<a class="trip" href="#/trip/${t.id}">${iconHtml(t,tripPhotos(t.id,spots,photos))}<div class="tb"><h3>${esc(t.name)}</h3><div class="sub">${esc(t.start||"")}${t.end?" 〜 "+esc(t.end):""}</div><div class="sub">スポット ${n}件</div></div><span class="go">›</span></a>`}).join("")+`</div>`:`<p class="sub">まだ旅行がありません。「＋ 旅行を追加」から始めます。</p>`);
   $("#newTrip").onclick=()=>tripForm();
   $("#bk").onclick=backup;$("#rs").onchange=restore;
 }
 function tripForm(t={}){
+  editing=true;
   app.innerHTML=`<div class="card"><h3>${t.id?"旅行を編集":"旅行を追加"}</h3>
   <label>旅行名</label><div class="vwrap"><input id="f_name" value="${esc(t.name||"")}" placeholder="例:2026 深圳 工場視察"></div>
   <div class="row"><div style="flex:1"><label>開始日</label><input type="date" id="f_start" value="${esc(t.start||"")}"></div><div style="flex:1"><label>終了日</label><input type="date" id="f_end" value="${esc(t.end||"")}"></div></div>
   <label>全体メモ</label><div class="vwrap"><textarea id="f_note">${esc(t.note||"")}</textarea></div>
   <div class="row" style="margin-top:14px"><button class="btn" id="ok">保存</button><button class="btn ghost" id="cancel">やめる</button></div></div>`;
   attachMics(app);
-  $("#cancel").onclick=()=>history.back();
+  $("#cancel").onclick=()=>route();
   $("#ok").onclick=async()=>{const n=$("#f_name").value.trim();if(!n){alert("旅行名を入力してください");return}
-    const v={...t,id:t.id||uid(),name:n,start:$("#f_start").value,end:$("#f_end").value,note:$("#f_note").value};
-    await DB.put("trips",v);location.hash="#/trip/"+v.id};
+    const now=t.id?await DB.get("trips",t.id):null; // 編集中に同期で届いた内容(アイコンなど)を消さない
+    const v={...t,...now,id:t.id||uid(),name:n,start:$("#f_start").value,end:$("#f_end").value,note:$("#f_note").value};
+    await DB.put("trips",v);const h="#/trip/"+v.id;if(location.hash===h)route();else location.hash=h};
 }
 async function viewTrip(id,tab){
   const t=await DB.get("trips",id);if(!t){location.hash="#/";return}
   setHead(t.name,`<a href="#/">一覧へ</a>`);
   const spots=(await DB.all("spots")).filter(s=>s.tripId===id).sort((a,b)=>(a.datetime||"").localeCompare(b.datetime||""));
   const photos=await DB.all("photos");
+  if(editing)return;
   app.innerHTML=`<div class="row" style="margin-bottom:10px"><button class="btn" id="addSpot">＋ スポット追加</button>
-   <button class="btn ghost sm" id="editTrip">旅行を編集</button><button class="btn danger sm" id="delTrip">旅行を削除</button></div>
+   <button class="btn ghost sm" id="editTrip">旅行を編集</button><button class="btn ghost sm" id="iconTrip">アイコン変更</button><button class="btn danger sm" id="delTrip">旅行を削除</button></div>
    <div class="row" style="margin-bottom:12px"><button class="btn ghost sm" id="slides">スライド表示</button><button class="btn ghost sm" id="pptx">PowerPoint出力</button><button class="btn ghost sm" id="pdf">PDF(印刷)</button></div>
    <div class="tabs"><a class="btn ${tab==="list"?"":"ghost"} sm" href="#/trip/${id}/list">一覧</a><a class="btn ${tab==="map"?"":"ghost"} sm" href="#/trip/${id}/map">地図</a></div>
    ${t.note?`<div class="card sub">${esc(t.note).replace(/\n/g,"<br>")}</div>`:""}
    <div id="tabbody"></div>`;
   $("#addSpot").onclick=()=>location.hash=`#/spot/new/${id}`;
   $("#editTrip").onclick=()=>tripForm(t);
+  $("#iconTrip").onclick=()=>iconPicker(t,tripPhotos(id,spots,photos));
   $("#delTrip").onclick=async()=>{if(!confirm("この旅行と、中のスポット・写真をすべて削除します。よろしいですか?"))return;
     for(const s of spots){for(const p of photos.filter(p=>p.spotId===s.id))await DB.del("photos",p.id);await DB.del("spots",s.id)}
     await DB.del("trips",id);location.hash="#/"};
@@ -490,7 +540,7 @@ async function syncNow(manual){
   if(!DBX.connected()){if(manual)alert("Dropboxに未接続です。「設定・同期」から接続してください。");return}
   if(syncing)return;if(!navigator.onLine){if(manual)alert("オフラインです。電波のある場所で、もう一度試してください。");return}
   syncing=true;const st=$("#stat");if(st)st.textContent="同期中…";
-  let ok=false;
+  let ok=false,again=false;
   try{
     // 1) 削除の反映
     for(const d of await DB.all("dels")){
@@ -501,7 +551,10 @@ async function syncNow(manual){
       await rawDel("dels",d.id);
     }
     // 2) 送信
-    for(const t of (await DB.all("trips")).filter(x=>x._dirty)){const r=await dbxUp(`/trips/${t.id}/trip.json`,jblob(strip(t)));await rawPut("trips",{...strip(t),_rev:r.rev})}
+    for(const t of (await DB.all("trips")).filter(x=>x._dirty)){const r=await dbxUp(`/trips/${t.id}/trip.json`,jblob(strip(t)));
+      const n=await DB.get("trips",t.id);if(!n)continue;
+      if(JSON.stringify(strip(n))===JSON.stringify(strip(t)))await rawPut("trips",{...strip(t),_rev:r.rev});
+      else{await rawPut("trips",{...n,_rev:r.rev,_dirty:1});again=true}} // 送信中に変更された分は残して、もう一度送る
     const spotsAll=await DB.all("spots");
     for(const s of spotsAll.filter(x=>x._dirty)){const r=await dbxUp(`/trips/${s.tripId}/spots/${s.id}.json`,jblob(strip(s)));await rawPut("spots",{...strip(s),_rev:r.rev})}
     for(const p of (await DB.all("photos")).filter(x=>x._dirty)){
@@ -532,8 +585,8 @@ async function syncNow(manual){
     for(const p of await DB.all("photos")){const T=spotTrip.get(p.spotId);if(p._rev&&!p._dirty&&T&&!remote.has(`/trips/${T}/photos/${p.id}.json`))await rawDel("photos",p.id)}
     localStorage.setItem("dbx_last",new Date().toISOString());ok=true;
   }catch(e){console.error(e);if(manual)alert("同期できませんでした: "+e.message)}
-  syncing=false;await updateStatus();
-  if(ok&&/^#\/(trip|settings)?\/?/.test(location.hash||"#/")&&!/#\/spot\//.test(location.hash))route();
+  syncing=false;await updateStatus();if(again)scheduleSync();
+  if(ok&&!editing&&/^#\/(trip|settings)?\/?/.test(location.hash||"#/")&&!/#\/spot\//.test(location.hash))route();
 }
 function viewSettings(){
   setHead("設定・同期",`<a href="#/">戻る</a>`);
